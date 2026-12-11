@@ -1,27 +1,216 @@
 #!/usr/bin/env bash
-# Codex tool shells may bypass the ~/.bashrc Git function.
-if [[ -n ${CODEX_SESSION_ID:-} && -z ${GIT_AUTHOR_NAME:-} ]]; then
-    . "$HOME/bin/git-author.sh"
-    useRepoIdentity "$@" || setCodexGitAuthor "$@"
-fi
+# Unified git wrapper:
+#   1. Tags GIT_AUTHOR_NAME with the active AI agent's model on commit-creating
+#      commands (Claude Code, Cursor Agent, Codex), honoring per-repo
+#      `git config attribution.agentTag false`.
+#   2. Routes hook-running commands (commit/push/merge/am/pull) through
+#      ~/bin/build-limited so pre-commit/pre-push builds share buildlimit.slice.
+
+args=("$@")
+git_ctx=()
+subcommand=
+for ((i = 0; i < ${#args[@]}; i++)); do
+    arg=${args[i]}
+    case "$arg" in
+        -C | -c | --git-dir | --work-tree | --namespace | --exec-path | --super-prefix | --config-env)
+            if (( i + 1 < ${#args[@]} )); then
+                git_ctx+=("$arg" "${args[i + 1]}")
+                ((i += 1))
+            fi
+            ;;
+        -C* | -c* | --git-dir=* | --work-tree=* | --namespace=* | --exec-path=* | --super-prefix=* | --config-env=*)
+            git_ctx+=("$arg")
+            ;;
+        -*) ;;
+        *)
+            subcommand=$arg
+            break
+            ;;
+    esac
+done
+
+resolve_agent_tag() {
+    /usr/bin/python3 - "$@" <<'PY' 2>/dev/null
+import glob, json, os, re, sqlite3, sys
+from pathlib import Path
+
+def format_claude_model(model_id: str) -> str:
+    m = re.match(r"^claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-\d{8})?$", model_id)
+    if m:
+        fam, maj, minor = m.group(1).capitalize(), m.group(2), m.group(3)
+        ver = f"{maj}.{minor}" if minor else maj
+        return f"Claude {fam} {ver}"
+    return model_id
+
+def claude_session_id() -> str:
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if sid:
+        return sid
+    # Walk ancestor PIDs to find enclosing Claude Code session file.
+    sessions_dir = Path.home() / ".claude" / "sessions"
+    if not sessions_dir.is_dir():
+        return ""
+    pid = os.getppid()
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        sf = sessions_dir / f"{pid}.json"
+        if sf.is_file():
+            try:
+                sid = json.loads(sf.read_text(encoding="utf-8")).get("sessionId", "")
+                if sid:
+                    return sid
+            except Exception:
+                pass
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            ppid = int(stat[stat.rfind(")") + 2:].split()[1])
+        except Exception:
+            break
+        pid = ppid
+    return ""
+
+def claude_tag() -> str:
+    in_claude = any(os.environ.get(k) for k in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT"))
+    sid = claude_session_id()
+    if not (in_claude or sid):
+        return ""
+    if not sid or not re.fullmatch(r"[A-Za-z0-9._-]+", sid):
+        return ""
+    base = Path.home() / ".claude" / "projects"
+    paths = glob.glob(str(base / "*" / f"{sid}.jsonl")) + glob.glob(
+        str(base / "*" / sid / "**" / "*.jsonl"), recursive=True
+    )
+    paths.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    model_id = ""
+    for path in paths[:3]:
+        try:
+            lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"model"' not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            m = (ev.get("message") or {}).get("model")
+            if ev.get("type") == "assistant" and m and m != "<synthetic>":
+                model_id = m
+                break
+        if model_id:
+            break
+    if not model_id:
+        return ""
+    tag = format_claude_model(model_id)
+    effort = os.environ.get("CLAUDE_EFFORT", "")
+    return f"{tag}, {effort}" if effort else tag
+
+def cursor_tag() -> str:
+    if not os.environ.get("CURSOR_AGENT"):
+        return ""
+    cid = os.environ.get("CURSOR_CONVERSATION_ID", "")
+    cfg_path = Path.home() / ".cursor" / "cli-config.json"
+    cfg = {}
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+
+    if cid and re.fullmatch(r"[A-Za-z0-9._-]+", cid):
+        cache_root = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+        cache_file = cache_root / "cursor-session-models" / cid
+        if cache_file.is_file():
+            try:
+                label = cache_file.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+                if label:
+                    return label
+            except Exception:
+                pass
+        matches = glob.glob(str(Path.home() / ".cursor" / "chats" / "*" / cid / "store.db"))
+        if len(matches) == 1:
+            try:
+                con = sqlite3.connect(f"file:{matches[0]}?mode=ro", uri=True)
+                row = con.execute("SELECT value FROM meta WHERE key = '0'").fetchone()
+                con.close()
+                if row:
+                    session_model = json.loads(bytes.fromhex(row[0]).decode("utf-8", "replace")).get("lastUsedModel") or ""
+                    if session_model:
+                        cfg_model = cfg.get("model") or {}
+                        if session_model in (cfg_model.get("modelId"), cfg_model.get("displayModelId")):
+                            name = cfg_model.get("displayNameShort") or cfg_model.get("displayName") or session_model
+                            eff = next((p.get("value") for p in (cfg.get("selectedModel") or {}).get("parameters", []) if p.get("id") == "effort" and p.get("value")), "")
+                            return f"{name}, {eff}" if eff else name
+                        return session_model
+            except Exception:
+                pass
+
+    cfg_model = cfg.get("model") or {}
+    name = cfg_model.get("displayNameShort") or cfg_model.get("displayName") or cfg_model.get("modelId") or ""
+    if not name:
+        return ""
+    eff = next((p.get("value") for p in (cfg.get("selectedModel") or {}).get("parameters", []) if p.get("id") == "effort" and p.get("value")), "")
+    return f"{name}, {eff}" if eff else name
+
+def codex_tag() -> str:
+    sid = os.environ.get("CODEX_SESSION_ID", "")
+    if not sid or not re.fullmatch(r"[0-9a-f-]{36}", sid):
+        return ""
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    paths = list((codex_home / "sessions").glob(f"*/*/*/*{sid}.jsonl"))
+    if len(paths) != 1:
+        return ""
+    model = effort = ""
+    try:
+        with paths[0].open(encoding="utf-8") as fh:
+            for line in fh:
+                if '"type":"turn_context"' not in line:
+                    continue
+                payload = json.loads(line).get("payload", {})
+                model = payload.get("model") or model
+                effort = payload.get("effort") or effort
+    except Exception:
+        return ""
+    if not model:
+        return ""
+    if model.startswith("gpt-"):
+        model = "GPT-" + model[4:].replace("-", " ").title()
+    return f"{model}, {effort}" if effort else model
+
+for fn in (claude_tag, cursor_tag, codex_tag):
+    t = fn()
+    if t:
+        print(t)
+        break
+PY
+}
+
+case "$subcommand" in
+    commit | merge | cherry-pick | revert | am | rebase)
+        if [[ "$(/usr/bin/git "${git_ctx[@]}" config --bool attribution.agentTag 2>/dev/null)" == "false" ]]; then
+            repo_name=$(/usr/bin/git "${git_ctx[@]}" config user.name 2>/dev/null || true)
+            repo_email=$(/usr/bin/git "${git_ctx[@]}" config user.email 2>/dev/null || true)
+            if [[ -n "$repo_name" && -n "$repo_email" ]]; then
+                export GIT_AUTHOR_NAME="$repo_name" GIT_AUTHOR_EMAIL="$repo_email"
+                export GIT_COMMITTER_NAME="$repo_name" GIT_COMMITTER_EMAIL="$repo_email"
+            fi
+        elif [[ -z ${GIT_AUTHOR_NAME:-} ]]; then
+            tag=$(resolve_agent_tag)
+            if [[ -n "$tag" ]]; then
+                base=$(/usr/bin/git "${git_ctx[@]}" config user.name 2>/dev/null || true)
+                [[ -n "$base" ]] && export GIT_AUTHOR_NAME="$base | $tag"
+            fi
+        fi
+        ;;
+esac
+
 # The subcommands whose hooks build and test (a repo's pre-commit and pre-push gates) run through ~/bin/build-limited,
 # in the shared buildlimit.slice. The rest run directly: they would only wait at the slice's start gate. Inside a
 # limited build (BUILD_LIMITED set), a hook's own git calls run directly; build-limited never nests.
 if [[ -z ${BUILD_LIMITED:-} && -x $HOME/bin/build-limited && -S ${XDG_RUNTIME_DIR:-/nonexistent}/bus ]]; then
-    args=("$@")
-    subcommand=
-    for ((i = 0; i < ${#args[@]}; i++)); do
-        case ${args[i]} in
-            -C | -c | --git-dir | --work-tree | --namespace | --exec-path | --super-prefix | --config-env)
-                ((i += 1)) ;; # global options whose value is the next argument
-            -*) ;;
-            *)
-                subcommand=${args[i]}
-                break
-                ;;
-        esac
-    done
-    case $subcommand in
+    case "$subcommand" in
         commit | push | merge | am | pull) exec "$HOME/bin/build-limited" /usr/bin/git "$@" ;;
     esac
 fi
