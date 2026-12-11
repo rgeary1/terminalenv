@@ -58,8 +58,8 @@ appendPath ~/.local/bin
 appendPath ~/go/bin
 appendPath ~/qbm/core/build
 appendPath ~/.npm/global/bin
-prependPath ~/bin
 prependPath ~/.local/bin
+prependPath ~/bin  # last, so it comes first: its wrappers (cursor, cursor-agent, agent) win over ~/.local/bin
 
 # Rust
 if [[ -d $HOME/.cargo/env ]]; then
@@ -165,6 +165,8 @@ alias r='build-run run'
 alias n='ninja-root-build'
 alias t='build-run test'
 alias c='build-run check'
+alias bd='CLICOLOR_FORCE=1 bd'
+alias lear='clear'
 
 export NINJA_STATUS='[%f/%t+%r] '
 export CCACHE_DIR=$HOME/.cache/ccache

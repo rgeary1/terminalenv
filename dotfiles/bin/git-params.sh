@@ -17,7 +17,7 @@ for arg in "$@"; do
       opts+=("$arg")
     fi
   else
-    if git rev-parse "$arg" >/dev/null 2>&1; then
+    if git show-ref "$arg" >/dev/null 2>&1; then
       # A git ref or git branch
       params+=("$arg")
     else
