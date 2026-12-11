@@ -46,8 +46,6 @@ export EDITOR=vim
 alias vi=vim
 export HOST=${HOST-$(hostname)}
 export HOST_COLOR="$COLOR_ORANGE"
-[ -e $HOME/.hostcolor ] && export HOST_COLOR="$(head -1 $HOME/.hostcolor)"
-[ -e $HOME/.bashrc.host ] && source $HOME/.bashrc.host
 
 function prependPath() { [ -d "$1" ] && export PATH="${1}:${PATH}"; makePathUnique; }
 function appendPath() { [ -d "$1" ] && export PATH="${PATH}:${1}"; makePathUnique; }
@@ -60,6 +58,9 @@ appendPath ~/qbm/core/build
 appendPath ~/.npm/global/bin
 prependPath ~/.local/bin
 prependPath ~/bin  # last, so it comes first: its wrappers (cursor, cursor-agent, agent) win over ~/.local/bin
+
+[ -e $HOME/.hostcolor ] && export HOST_COLOR="$(head -1 $HOME/.hostcolor)"
+[ -e $HOME/.bashrc.host ] && source $HOME/.bashrc.host
 
 # Rust
 if [[ -d $HOME/.cargo/env ]]; then
